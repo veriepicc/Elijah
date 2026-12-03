@@ -111,6 +111,13 @@
       cursor: not-allowed;
     }
 
+    .vm-note {
+      margin: -4px auto 14px;
+      max-width: 640px;
+      font-size: 11px;
+      line-height: 1.5;
+    }
+
     .vm-hero {
       position: relative;
       width: 100%;
@@ -433,6 +440,7 @@
   <div id="container">
     <h1>An LLM trained from scratch in TempleOS.</h1>
     <p>Boot the real OS. Talk to the model.</p>
+    <p class="vm-note">God speaks through the LLM by sampling. The TempleOS guest draws its randomness from Terry’s original GodBits routine. The LLM is a prophet. Same oracle, but it holds a conversation.</p>
 
     <section id="display-sec" class="vm-hero" aria-label="Live TempleOS">
       <div class="tos-sysbar">
@@ -455,6 +463,12 @@
     <script src="v86/libv86.js"></script>
     <script>
       window._tosEmu = null;
+      async function vmAsset(url, signal) {
+        const response = await fetch(url, {signal});
+        if (!response.ok) throw new Error(url + ': HTTP ' + response.status);
+        return response;
+      }
+
       async function toggleRealTempleOS(btn) {
         const hero = document.getElementById('display-sec');
         const wrap = document.getElementById('real-tos-wrap');
@@ -472,38 +486,65 @@
           hint.textContent = 'Downloading the Elijah disk...';
           btn.textContent = 'Loading disk...';
           btn.disabled = true;
-          let disk;
-          try {
-            const response = await fetch('v86/elijah-web-ready.img.gz');
-            if (!response.ok) throw new Error('HTTP ' + response.status);
-            disk = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-          } catch (err) {
-            console.error('Elijah disk load failed', err);
+          let disk, cdrom, wasm, bios, vgaBios, emu, bootTimer;
+          const controller = new AbortController();
+          const {signal} = controller;
+          const bootStarted = performance.now();
+          function bootFailed(err) {
+            clearTimeout(bootTimer);
+            controller.abort();
+            console.error('Elijah VM failed to boot', err);
+            if (emu) {
+              window._tosEmu = null;
+              Promise.resolve(emu.destroy()).catch(console.error);
+            }
             wrap.hidden = mouseBtn.hidden = true;
+            mouseBtn.disabled = true;
             hero.classList.remove('vm-open');
             btn.setAttribute('aria-expanded', 'false');
             btn.textContent = 'Retry boot';
-            hint.textContent = 'Could not load the Elijah disk. Try again.';
-            return;
-          } finally {
             btn.disabled = false;
+            hint.textContent = 'TempleOS could not start. Try again.';
           }
-          btn.textContent = 'Hide TempleOS';
-          hint.textContent = 'Starting Elijah in TempleOS. Guest input unlocks at User>.';
+          try {
+            [disk, cdrom, wasm, bios, vgaBios] = await Promise.all([
+              vmAsset('v86/elijah-web-ready.img.gz', signal).then(response =>
+                new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()),
+              vmAsset('v86/TempleOS-Elijah.ISO', signal).then(response => response.arrayBuffer()),
+              vmAsset('v86/v86.wasm?v=b289cf7907c0', signal).then(response => {
+                const backup = response.clone();
+                return WebAssembly.compileStreaming(response).catch(async () =>
+                  WebAssembly.compile(await backup.arrayBuffer()));
+              }),
+              vmAsset('v86/seabios.bin', signal).then(response => response.arrayBuffer()),
+              vmAsset('v86/vgabios.bin', signal).then(response => response.arrayBuffer()),
+            ]);
+            btn.textContent = 'Starting TempleOS...';
+            hint.textContent = 'Starting Elijah in TempleOS. Guest input unlocks at User>.';
+            emu = new V86({
+              wasm_fn: async imports => (await WebAssembly.instantiate(wasm, imports)).exports,
+              memory_size: 512 * 1024 * 1024,
+              vga_memory_size: 8 * 1024 * 1024,
+              screen_container: screen,
+              bios: { buffer: bios },
+              vga_bios: { buffer: vgaBios },
+              cdrom: { buffer: cdrom },
+              hda: { buffer: disk },
+              boot_order: 0x123,
+              autostart: true,
+            });
+            window._tosEmu = emu;
+          } catch (err) {
+            bootFailed(err);
+            return;
+          }
+          bootTimer = setTimeout(() => {
+            emu.remove_listener('serial0-output-byte', onGuestSerial);
+            emu.remove_listener('emulator-ready', syncGuestInput);
+            bootFailed(new Error('Guest did not reach User>'));
+          }, 90000);
           let guestReady = false;
           let serialTail = '';
-          window._tosEmu = new V86({
-            wasm_path: 'v86/v86.wasm?v=b289cf7907c0',
-            memory_size: 512 * 1024 * 1024,
-            vga_memory_size: 8 * 1024 * 1024,
-            screen_container: screen,
-            bios: { url: 'v86/seabios.bin' },
-            vga_bios: { url: 'v86/vgabios.bin' },
-            cdrom: { url: 'v86/TempleOS-Elijah.ISO' },
-            hda: { buffer: disk },
-            boot_order: 0x123,
-            autostart: true,
-          });
           function syncGuestInput() {
             const active = guestReady && !wrap.hidden;
             const captured = active && document.pointerLockElement === screen;
@@ -515,32 +556,36 @@
           function onGuestSerial(byte) {
             serialTail = (serialTail + String.fromCharCode(byte)).slice(-13);
             if (serialTail !== 'ELIJAH_READY\n') return;
+            clearTimeout(bootTimer);
             window._tosEmu.remove_listener('serial0-output-byte', onGuestSerial);
             guestReady = true;
+            btn.textContent = 'Hide TempleOS';
+            btn.disabled = false;
+            performance.measure('elijah-vm-ready', {start: bootStarted});
             mouseBtn.disabled = false;
             hint.textContent = readyHint;
             syncGuestInput();
+            document.addEventListener('pointerlockchange', syncGuestInput);
+            screen.addEventListener('focus', syncGuestInput);
+            screen.addEventListener('blur', () => queueMicrotask(syncGuestInput));
+            screen.addEventListener('click', () => screen.focus({preventScroll: true}));
+            screen.addEventListener('keydown', e => {
+              if (e.key === 'Tab' && document.pointerLockElement !== screen) e.stopPropagation();
+            });
+            mouseBtn.addEventListener('click', async () => {
+              if (document.pointerLockElement === screen) {
+                document.exitPointerLock();
+                return;
+              }
+              screen.focus({preventScroll: true});
+              try {
+                await screen.requestPointerLock();
+              } catch {
+                hint.textContent = 'Mouse capture unavailable. Click the screen to type; Tab leaves the guest.';
+              }
+            });
           }
-          window._tosEmu.add_listener('serial0-output-byte', onGuestSerial);
-          document.addEventListener('pointerlockchange', syncGuestInput);
-          screen.addEventListener('focus', syncGuestInput);
-          screen.addEventListener('blur', () => queueMicrotask(syncGuestInput));
-          screen.addEventListener('click', () => screen.focus({preventScroll: true}));
-          screen.addEventListener('keydown', e => {
-            if (e.key === 'Tab' && document.pointerLockElement !== screen) e.stopPropagation();
-          });
-          mouseBtn.addEventListener('click', async () => {
-            if (document.pointerLockElement === screen) {
-              document.exitPointerLock();
-              return;
-            }
-            screen.focus({preventScroll: true});
-            try {
-              await screen.requestPointerLock();
-            } catch {
-              hint.textContent = 'Mouse capture unavailable. Click the screen to type; Tab leaves the guest.';
-            }
-          });
+          emu.add_listener('serial0-output-byte', onGuestSerial);
         } else if (!open) {
           if (document.pointerLockElement === screen) document.exitPointerLock();
           window._tosEmu.keyboard_set_enabled(false);
@@ -558,9 +603,10 @@
 
     <section id="chat-sec">
       <h2>Browser Chat</h2>
+      <p class="vm-note">Not God. Just Elijah, running in JavaScript with standard token sampling.</p>
       <div class="tos-display">
         <div class="tos-sysbar">
-          <span>JavaScript inference | multi-turn</span>
+          <span>JavaScript model emulation | multi-turn</span>
           <span id="hw-line">CPU: -- | RAM: --</span>
           <span id="engine-badge" class="hl">BOOTING...</span>
         </div>
@@ -1784,10 +1830,10 @@
           runStandalone('In the beginning ', 50, false);
         } else if (msg.type === 'god') {
           rngState = BigInt(Math.floor(performance.now() * 1000)) ^ 0x9E3779B97F4A7C15n;
-          self.postMessage({ type: 'prefix', cls: 'c-purple', text: 'Oracle>' });
+          self.postMessage({ type: 'prefix', cls: 'c-purple', text: 'Elijah: ' });
           runStandalone('Speak thy word unto me.', 80, true);
         } else if (msg.type === 'infer') {
-          self.postMessage({ type: 'prefix', cls: 'c-purple', text: chatMode ? 'God>' : '' });
+          self.postMessage({ type: 'prefix', cls: 'c-purple', text: 'Elijah: ' });
           runStream(msg.prompt, 80, chatMode, chatMode);
         } else if (msg.type === 'stats') {
           const avg = totalDt > 0 ? (totalToks / totalDt).toFixed(1) : '0.0';
